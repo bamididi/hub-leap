@@ -105,7 +105,7 @@
 )
 
 (define-map cross-chain-reputation-bridges
-    {chain-id: uint, user: principal}
+    {target-chain-id: uint, user: principal}
     {
         external-address: (buff 32),
         reputation-snapshot: uint,
@@ -177,6 +177,28 @@
 
 (define-private (calculate-negative-stake-weight (validator-index uint) (accumulator uint))
     accumulator ;; Simplified implementation
+)
+
+(define-private (update-validator-accuracy (validator principal) (correct-vote bool))
+    (match (map-get? reputation-validators validator)
+        validator-data
+        (let (
+            (current-accuracy (get accuracy-score validator-data))
+            (new-accuracy (if correct-vote
+                (let ((increased-accuracy (+ current-accuracy u50)))
+                    (if (> increased-accuracy u10000) u10000 increased-accuracy))
+                (let ((decreased-accuracy (- current-accuracy u100)))
+                    (if (< current-accuracy u100) u0 decreased-accuracy))
+            ))
+        )
+        (map-set reputation-validators validator
+            (merge validator-data {
+                accuracy-score: new-accuracy,
+                total-attestations: (+ (get total-attestations validator-data) u1)
+            })
+        ))
+        false
+    )
 )
 
 ;; Public Functions
@@ -301,6 +323,9 @@
     (let (
         (attestation (unwrap! (map-get? credential-attestations attestation-id) ERR_ATTESTATION_NOT_FOUND))
         (consensus-result (calculate-stake-weighted-consensus attestation-id))
+        (subject (get subject attestation))
+        (domain (get domain attestation))
+        (reputation-delta (get reputation-delta attestation))
     )
     (begin
         (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
@@ -310,4 +335,236 @@
         (if (is-eq consensus-result u1)
             (begin
                 (map-set credential-attestations attestation-id
-                    (merge attestation {verified:
+                    (merge attestation {verified: true})
+                )
+                (try! (update-user-reputation subject domain reputation-delta))
+                (ok true)
+            )
+            (begin
+                (map-set credential-attestations attestation-id
+                    (merge attestation {verified: false})
+                )
+                (ok false)
+            )
+        )
+    ))
+)
+
+(define-public (update-user-reputation (user principal) (domain uint) (reputation-delta uint))
+    (let (
+        (current-reputation (default-to 
+            {
+                reputation-score: u0,
+                last-updated: block-height,
+                total-attestations: u0,
+                positive-votes: u0,
+                negative-votes: u0,
+                stake-weight: u0
+            }
+            (map-get? user-reputation-matrix {user: user, domain: domain})
+        ))
+        (decayed-score (calculate-reputation-decay 
+            (get reputation-score current-reputation) 
+            (get last-updated current-reputation)
+        ))
+        (new-score (let ((calculated-score (+ decayed-score reputation-delta)))
+                       (if (> calculated-score MAX_REPUTATION_SCORE) MAX_REPUTATION_SCORE calculated-score)))
+        (domain-config (unwrap! (map-get? domain-configurations domain) ERR_INVALID_DOMAIN))
+    )
+    (begin
+        (asserts! (validate-domain domain) ERR_INVALID_DOMAIN)
+        (asserts! (is-domain-active domain) ERR_DOMAIN_NOT_ACTIVE)
+        (asserts! (<= new-score (get max-score-cap domain-config)) ERR_INVALID_REPUTATION_SCORE)
+        
+        (map-set user-reputation-matrix {user: user, domain: domain}
+            (merge current-reputation {
+                reputation-score: new-score,
+                last-updated: block-height,
+                total-attestations: (+ (get total-attestations current-reputation) u1),
+                positive-votes: (if (> reputation-delta u0) 
+                    (+ (get positive-votes current-reputation) u1) 
+                    (get positive-votes current-reputation)
+                ),
+                negative-votes: (if (is-eq reputation-delta u0) 
+                    (+ (get negative-votes current-reputation) u1) 
+                    (get negative-votes current-reputation)
+                )
+            })
+        )
+        (ok true)
+    ))
+)
+
+(define-public (set-privacy-settings 
+    (selective-disclosure bool) 
+    (ring-signature-size uint) 
+    (privacy-level uint) 
+    (authorized-verifiers (list 10 principal)))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (<= privacy-level u3) ERR_INVALID_REPUTATION_SCORE)
+        (asserts! (and (>= ring-signature-size u3) (<= ring-signature-size u100)) ERR_INVALID_REPUTATION_SCORE)
+        
+        (map-set user-privacy-settings tx-sender {
+            selective-disclosure: selective-disclosure,
+            ring-signature-size: ring-signature-size,
+            privacy-level: privacy-level,
+            authorized-verifiers: authorized-verifiers
+        })
+        (ok true)
+    )
+)
+
+(define-public (bridge-cross-chain-reputation 
+    (target-chain-id uint) 
+    (external-address (buff 32)) 
+    (reputation-snapshot uint))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (<= reputation-snapshot MAX_REPUTATION_SCORE) ERR_INVALID_REPUTATION_SCORE)
+        
+        (map-set cross-chain-reputation-bridges {target-chain-id: target-chain-id, user: tx-sender} {
+            external-address: external-address,
+            reputation-snapshot: reputation-snapshot,
+            bridge-timestamp: block-height,
+            verified: false
+        })
+        (ok true)
+    )
+)
+
+(define-public (delegate-organization-reputation 
+    (member principal) 
+    (inherited-weight uint) 
+    (role-multiplier uint))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (<= inherited-weight u100) ERR_INVALID_REPUTATION_SCORE)
+        (asserts! (<= role-multiplier u500) ERR_INVALID_REPUTATION_SCORE)
+        
+        (map-set organization-reputation-inheritance {organization: tx-sender, member: member} {
+            inherited-weight: inherited-weight,
+            role-multiplier: role-multiplier,
+            delegation-timestamp: block-height,
+            active: true
+        })
+        (ok true)
+    )
+)
+
+(define-public (revoke-organization-delegation (member principal))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        
+        (match (map-get? organization-reputation-inheritance {organization: tx-sender, member: member})
+            delegation-data
+            (begin
+                (map-set organization-reputation-inheritance {organization: tx-sender, member: member}
+                    (merge delegation-data {active: false})
+                )
+                (ok true)
+            )
+            ERR_ATTESTATION_NOT_FOUND
+        )
+    )
+)
+
+(define-public (update-validator-stake (new-stake-amount uint))
+    (begin
+        (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+        (asserts! (>= new-stake-amount MIN_VALIDATOR_STAKE) ERR_INSUFFICIENT_STAKE)
+        
+        (match (map-get? reputation-validators tx-sender)
+            validator-data
+            (begin
+                (map-set reputation-validators tx-sender
+                    (merge validator-data {stake-amount: new-stake-amount})
+                )
+                (ok true)
+            )
+            ERR_VALIDATOR_NOT_REGISTERED
+        )
+    )
+)
+
+(define-public (pause-contract)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (var-set contract-paused true)
+        (ok true)
+    )
+)
+
+(define-public (unpause-contract)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (var-set contract-paused false)
+        (ok true)
+    )
+)
+
+(define-public (update-decay-rate (new-decay-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= new-decay-rate u1000) ERR_INVALID_DECAY_RATE)
+        (var-set reputation-decay-rate new-decay-rate)
+        (ok true)
+    )
+)
+
+;; Read-only Functions
+(define-read-only (get-user-reputation (user principal) (domain uint))
+    (match (map-get? user-reputation-matrix {user: user, domain: domain})
+        reputation-data
+        (let (
+            (decayed-score (calculate-reputation-decay 
+                (get reputation-score reputation-data) 
+                (get last-updated reputation-data)
+            ))
+        )
+        (ok (merge reputation-data {reputation-score: decayed-score}))
+        )
+        (ok {
+            reputation-score: u0,
+            last-updated: block-height,
+            total-attestations: u0,
+            positive-votes: u0,
+            negative-votes: u0,
+            stake-weight: u0
+        })
+    )
+)
+
+(define-read-only (get-attestation-details (attestation-id uint))
+    (ok (map-get? credential-attestations attestation-id))
+)
+
+(define-read-only (get-validator-info (validator principal))
+    (ok (map-get? reputation-validators validator))
+)
+
+(define-read-only (get-domain-config (domain uint))
+    (ok (map-get? domain-configurations domain))
+)
+
+(define-read-only (get-contract-stats)
+    (ok {
+        total-validators: (var-get total-validators),
+        total-attestations: (var-get total-attestations),
+        contract-paused: (var-get contract-paused),
+        reputation-decay-rate: (var-get reputation-decay-rate),
+        minimum-consensus-threshold: (var-get minimum-consensus-threshold)
+    })
+)
+
+(define-read-only (get-privacy-settings (user principal))
+    (ok (map-get? user-privacy-settings user))
+)
+
+(define-read-only (is-attestation-expired (attestation-id uint))
+    (match (map-get? credential-attestations attestation-id)
+        attestation
+        (ok (>= block-height (get expiry attestation)))
+        (ok true)
+    )
+)
